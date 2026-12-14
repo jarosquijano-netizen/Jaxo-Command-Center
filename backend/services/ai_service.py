@@ -33,6 +33,26 @@ class AIService:
             self.client = None
             self.model = None
     
+    def _ask(self, prompt: str, max_tokens: int):
+        """Envía un prompt a Claude y devuelve (texto, stop_reason).
+
+        Los modelos actuales (Sonnet 5.5 en adelante) rechazan `temperature`
+        y devuelven bloques de razonamiento antes del texto, así que aquí se
+        unen solo los bloques de tipo "text". En Sonnet 5.5 se usa
+        thinking=between_tools: sin herramientas equivale a no razonar, igual
+        que el modelo anterior, y todo max_tokens queda para el JSON.
+        """
+        params = {
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if self.model and self.model.startswith("claude-sonnet-5-5"):
+            params["thinking"] = {"type": "between_tools"}
+        response = self.client.messages.create(**params)
+        text = "".join(b.text for b in response.content if getattr(b, "type", None) == "text")
+        return text, getattr(response, "stop_reason", None)
+
     def generate_weekly_menu(self, family_members: List[Dict], settings: Dict,
                              house_config: Dict, historical_ratings: Optional[List[Dict]] = None,
                              week_start=None, previous_dishes: Optional[List[str]] = None,
@@ -60,20 +80,7 @@ class AIService:
             
             # Una semana completa con varias comidas por día y macros por plato
             # supera con holgura los 8k tokens: si se trunca, el JSON no parsea.
-            response = self.client.messages.create(
-                model=self.model,
-                max_tokens=16000,
-                temperature=0.9,
-                messages=[
-                    {
-                        "role": "user",
-                        "content": prompt
-                    }
-                ]
-            )
-
-            content = response.content[0].text
-            stop_reason = getattr(response, 'stop_reason', None)
+            content, stop_reason = self._ask(prompt, 16000)
             logger.info(f"Respuesta recibida de Claude (stop_reason={stop_reason}, {len(content)} chars)")
 
             menu_data = self._extract_json_from_response(content)
@@ -119,19 +126,7 @@ class AIService:
         try:
             prompt = self._build_regeneration_prompt(menu_data, dia, comida, tipo, family_members)
             
-            response = self.client.messages.create(
-                model=self.model,
-                max_tokens=2000,
-                temperature=0.7,
-                messages=[
-                    {
-                        "role": "user", 
-                        "content": prompt
-                    }
-                ]
-            )
-            
-            content = response.content[0].text
+            content, _ = self._ask(prompt, 2000)
             updated_data = self._extract_json_from_response(content)
             
             # Integrar los cambios en el menú existente
@@ -1167,13 +1162,7 @@ IMPORTANTE:
         """Generate menu for a single day with optional meal/preference filters."""
         try:
             prompt = self._build_single_day_prompt(current_menu, dia, comidas, tipo, family_members, preferences)
-            response = self.client.messages.create(
-                model=self.model,
-                max_tokens=3000,
-                temperature=0.8,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            content = response.content[0].text
+            content, _ = self._ask(prompt, 3000)
             new_data = self._extract_json_from_response(content)
             if not new_data:
                 raise ValueError("No se pudo extraer JSON de la respuesta de Claude")
@@ -1231,13 +1220,8 @@ IMPORTANTE:
             )
             try:
                 prompt = self._build_variety_fix_prompt(menu_data, repeats, previous_dishes, family_members)
-                response = self.client.messages.create(
-                    model=self.model,
-                    max_tokens=min(16000, 900 * len(repeats) + 1000),
-                    temperature=0.9,
-                    messages=[{"role": "user", "content": prompt}],
-                )
-                fixes = self._extract_json_from_response(response.content[0].text)
+                fix_text, _ = self._ask(prompt, min(16000, 900 * len(repeats) + 1000))
+                fixes = self._extract_json_from_response(fix_text)
             except Exception as e:
                 logger.error(f"No se pudieron corregir las repeticiones: {e}")
                 return menu_data
@@ -2115,13 +2099,7 @@ FORMATO EXACTO:
 }}"""
 
         try:
-            response = self.client.messages.create(
-                model=self.model,
-                max_tokens=3000,
-                temperature=0.3,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            content = response.content[0].text
+            content, _ = self._ask(prompt, 3000)
             parsed = self._extract_json_from_response(content)
             if not parsed:
                 logger.warning("[rebuild_shopping_list] no se pudo parsear JSON, se mantiene la lista existente")
